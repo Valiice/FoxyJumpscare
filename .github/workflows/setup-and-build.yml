@@ -47,6 +47,9 @@ jobs:
           Invoke-WebRequest -Uri "${{ env.DALAMUD_ARCHIVE_URL }}" -OutFile "${{ env.DALAMUD_HOME }}.zip"
           Expand-Archive -Path "${{ env.DALAMUD_HOME }}.zip" -DestinationPath "${{ env.DALAMUD_HOME }}"
 
+      - name: Run Tests
+        run: dotnet test FoxyJumpscare.Tests/FoxyJumpscare.Tests.csproj --configuration ${{ inputs.configuration }}
+
       - name: Build Project
         shell: pwsh
         run: |
