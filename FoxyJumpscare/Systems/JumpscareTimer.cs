@@ -1,61 +1,30 @@
-using Dalamud.Plugin.Services;
 using FoxyJumpscare.Core;
 
 namespace FoxyJumpscare.Systems;
 
-public class JumpscareTimer : IDisposable
+public sealed class JumpscareTimer : IDisposable
 {
-    private readonly IFramework _framework;
+    private static readonly TimeSpan _rollInterval = TimeSpan.FromSeconds(1);
+
+    private readonly PeriodicTimer _timer = new(_rollInterval);
     private readonly Configuration _configuration;
-    private float _timeSinceLastCheck;
+    private readonly Action _onJumpscare;
 
-    public event Action? OnJumpscareTriggered;
-
-    public JumpscareTimer(IFramework framework, Configuration configuration)
+    public JumpscareTimer(Configuration configuration, Action onJumpscare)
     {
-        _framework = framework;
         _configuration = configuration;
-
-        _framework.Update += OnFrameworkUpdate;
+        _onJumpscare = onJumpscare;
+        _ = Task.Run(RollEverySecondAsync);
     }
 
-    private void OnFrameworkUpdate(IFramework framework)
+    private async Task RollEverySecondAsync()
     {
-        if (!_configuration.Enabled)
-            return;
-
-        _timeSinceLastCheck += (float)framework.UpdateDelta.TotalSeconds;
-
-        if (ShouldPerformCheck())
+        while (await _timer.WaitForNextTickAsync())
         {
-            ResetTimer();
-            CheckForJumpscare();
+            if (_configuration.Enabled && Random.Shared.Next(_configuration.JumpscareOdds) == 0)
+                await Services.Framework.RunOnFrameworkThread(_onJumpscare);
         }
     }
 
-    private bool ShouldPerformCheck()
-    {
-        return _timeSinceLastCheck >= 1.0f;
-    }
-
-    private void ResetTimer()
-    {
-        _timeSinceLastCheck = 0f;
-    }
-
-    private void CheckForJumpscare()
-    {
-        int roll = Random.Shared.Next(1, _configuration.JumpscareOdds + 1);
-
-        if (roll == 1)
-        {
-            OnJumpscareTriggered?.Invoke();
-        }
-    }
-
-    public void Dispose()
-    {
-        _framework.Update -= OnFrameworkUpdate;
-        GC.SuppressFinalize(this);
-    }
+    public void Dispose() => _timer.Dispose();
 }

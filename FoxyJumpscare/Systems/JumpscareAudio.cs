@@ -1,141 +1,64 @@
 using FoxyJumpscare.Core;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
-using System.Reflection;
 
 namespace FoxyJumpscare.Systems;
 
-public class JumpscareAudio : IDisposable
+public sealed class JumpscareAudio(Configuration configuration) : IDisposable
 {
-    private readonly Configuration _configuration;
-    private readonly byte[] _cachedMp3Bytes;
-    private readonly object _lock = new();
-    private WaveOutEvent? _waveOut;
-    private bool _disposed;
+    private const string _screamResource = "scream.mp3";
+    private static readonly TimeSpan _stopTimeout = TimeSpan.FromSeconds(1);
 
-    public JumpscareAudio(Configuration configuration)
+    private CancellationTokenSource _stopSource = new();
+    private Task _playback = Task.CompletedTask;
+
+    public bool IsPlaying => !_playback.IsCompleted;
+
+    public void Play()
     {
-        _configuration = configuration;
-        _cachedMp3Bytes = LoadMp3Bytes();
-    }
+        _stopSource.Cancel();
+        _stopSource = new CancellationTokenSource();
 
-    private static byte[] LoadMp3Bytes()
-    {
-        var assembly = Assembly.GetExecutingAssembly();
-        using var stream = assembly.GetManifestResourceStream("FoxyJumpscare.Resources.scream.mp3")
-            ?? throw new InvalidOperationException("Embedded scream.mp3 resource not found.");
-        using var ms = new MemoryStream();
-        stream.CopyTo(ms);
-        return ms.ToArray();
-    }
-
-    public void PlayScream()
-    {
-        // Stop any previous playback (quick — just signals the device)
-        WaveOutEvent? previous;
-        lock (_lock)
-        {
-            previous = _waveOut;
-            _waveOut = null;
-        }
-        if (previous != null)
-        {
-            previous.Stop();
-            previous.Dispose();
-        }
-
-        // Capture volume on the game thread so we don't read config off-thread
-        var volume = _configuration.Volume;
-
-        Task.Run(() => PlayScreamAsync(volume));
-    }
-
-    private void PlayScreamAsync(float volume)
-    {
-        var memoryStream = new MemoryStream(_cachedMp3Bytes);
-        var reader = new Mp3FileReader(memoryStream);
-        var waveOut = new WaveOutEvent();
-
-        lock (_lock)
-        {
-            if (_disposed)
-            {
-                reader.Dispose();
-                memoryStream.Dispose();
-                waveOut.Dispose();
-                return;
-            }
-            _waveOut = waveOut;
-        }
-
-        var volumeProvider = new VolumeSampleProvider(reader.ToSampleProvider())
-        {
-            Volume = volume
-        };
-        waveOut.Init(volumeProvider);
-
-        // Save the real app volume AFTER Init() so we get the actual mixer value,
-        // then max out the device so sample-level volume isn't capped by a low mixer.
-        var previousVolume = waveOut.Volume;
-        var volumeChanged = false;
-
-        try
-        {
-            waveOut.Volume = 1.0f;
-            volumeChanged = true;
-
-            waveOut.PlaybackStopped += (sender, args) =>
-            {
-                waveOut.Volume = previousVolume;
-                reader.Dispose();
-                memoryStream.Dispose();
-                waveOut.Dispose();
-
-                lock (_lock)
-                {
-                    if (_waveOut == waveOut)
-                        _waveOut = null;
-                }
-            };
-
-            waveOut.Play();
-        }
-        catch
-        {
-            if (volumeChanged)
-            {
-                try { waveOut.Volume = previousVolume; } catch { }
-            }
-            reader.Dispose();
-            memoryStream.Dispose();
-            waveOut.Dispose();
-
-            lock (_lock)
-            {
-                if (_waveOut == waveOut)
-                    _waveOut = null;
-            }
-        }
+        var volume = configuration.Volume;
+        var stopToken = _stopSource.Token;
+        _playback = _playback.ContinueWith(_ => PlayScream(volume, stopToken), TaskScheduler.Default);
     }
 
     public void Dispose()
     {
-        WaveOutEvent? current;
-        lock (_lock)
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            current = _waveOut;
-            _waveOut = null;
-        }
+        _stopSource.Cancel();
+        _playback.Wait(_stopTimeout * 2);
+    }
 
-        if (current != null)
-        {
-            current.Stop();
-            current.Dispose();
-        }
+    private static void PlayScream(float volume, CancellationToken stopToken)
+    {
+        if (stopToken.IsCancellationRequested)
+            return;
 
-        GC.SuppressFinalize(this);
+        try
+        {
+            using var stream = typeof(JumpscareAudio).Assembly.GetManifestResourceStream(_screamResource)!;
+            using var reader = new Mp3FileReaderBase(stream, format => new AcmMp3FrameDecompressor(format));
+            using var device = new WaveOutEvent();
+            device.Init(new VolumeSampleProvider(reader.ToSampleProvider()) { Volume = volume });
+            PlayUntilStopped(device, reader.TotalTime, stopToken);
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error(ex, "playing the scream");
+        }
+    }
+
+    private static void PlayUntilStopped(WaveOutEvent device, TimeSpan duration, CancellationToken stopToken)
+    {
+        // NAudio raises PlaybackStopped on a raw pool thread, where an exception (even a disposed event) kills the game.
+        var stopped = new ManualResetEvent(false);
+        device.PlaybackStopped += (_, _) => stopped.Set();
+
+        device.Play();
+        WaitHandle.WaitAny([stopped, stopToken.WaitHandle], duration + _stopTimeout);
+        device.Stop();
+        var stoppedInTime = stopped.WaitOne(_stopTimeout);
+        Diagnostics.Event($"scream ended, interrupted={stopToken.IsCancellationRequested} stopped={stoppedInTime}");
     }
 }

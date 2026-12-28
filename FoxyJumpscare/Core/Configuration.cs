@@ -3,24 +3,46 @@ using Dalamud.Plugin;
 
 namespace FoxyJumpscare.Core;
 
+// Saved configs store this type name, so moving it to another namespace resets every player's settings.
 public class Configuration : IPluginConfiguration
 {
+    public const int MinOdds = 1000;
+    public const int MaxOdds = 50000;
+    public const int DefaultOdds = 10000;
+    public const float DefaultVolume = 0.8f;
+
     public int Version { get; set; } = 1;
 
-    // Jumpscare odds: 1 in X chance per second
-    // Default: 1/10000 (matches original mod)
-    // Range: 1/1000 to 1/50000
-    public int JumpscareOdds { get; set; } = 10000;
+    public int JumpscareOdds
+    {
+        get;
+        set => field = Math.Clamp(value, MinOdds, MaxOdds);
+    } = DefaultOdds;
 
-    // Volume: 0.0 (mute) to 1.0 (100%)
-    // Default: 0.8 (80%)
-    public float Volume { get; set; } = 0.8f;
+    public float Volume
+    {
+        get;
+        set => field = Math.Clamp(value, 0f, 1f);
+    } = DefaultVolume;
 
-    // Enable/disable plugin functionality
     public bool Enabled { get; set; } = true;
 
-    public void Save(IDalamudPluginInterface pluginInterface)
-    {
-        pluginInterface.SavePluginConfig(this);
-    }
+    public bool PauseInDuty { get; set; }
+
+    public bool PauseInCombat { get; set; }
+
+    public bool PauseInCutscene { get; set; } = true;
+
+    public bool DebugTrace { get; set; }
+
+    public string? LastSeenVersion { get; set; }
+
+    public bool DiscordNoticeDismissed { get; set; }
+
+    public bool ShowHeaderLinks { get; set; } = true;
+
+    public static Configuration Load(IDalamudPluginInterface pluginInterface) =>
+        pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+
+    public void Save() => Services.PluginInterface.SavePluginConfig(this);
 }

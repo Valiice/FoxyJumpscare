@@ -1,109 +1,150 @@
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
-using Dalamud.Plugin.Services;
 using FoxyJumpscare.Core;
 using FoxyJumpscare.Systems;
-using FoxyJumpscare.UI;
+using FoxyJumpscare.Windows;
 
 namespace FoxyJumpscare;
 
-public class Plugin : IDalamudPlugin
+public sealed class Plugin : IDalamudPlugin
 {
-    public static string Name => "Foxy Jumpscare Plugin";
-
     private const string _commandName = "/foxy";
 
-    private readonly IDalamudPluginInterface _pluginInterface;
-    private readonly ICommandManager _commandManager;
-    private readonly Configuration _configuration;
-    private readonly WindowSystem _windowSystem;
-    private readonly SettingsWindow _settingsWindow;
-    private readonly JumpscareTimer _timer;
+    private readonly WindowSystem _windowSystem = new("FoxyJumpscare");
+    private readonly MainWindow _mainWindow;
+    private readonly ChangelogWindow _changelogWindow;
     private readonly JumpscareAudio _audio;
     private readonly JumpscareOverlay _overlay;
+    private JumpscareTimer? _timer;
+    private DevBridge? _devBridge;
 
-    public Plugin(
-        IDalamudPluginInterface pluginInterface,
-        ICommandManager commandManager,
-        IFramework framework,
-        ITextureProvider textureProvider)
+    public Plugin(IDalamudPluginInterface pluginInterface)
     {
-        _pluginInterface = pluginInterface;
-        _commandManager = commandManager;
+        pluginInterface.Create<Services>();
+        var config = Configuration.Load(pluginInterface);
+        Diagnostics.Start(config.DebugTrace);
 
-        _configuration = LoadOrCreateConfiguration();
+        var current = typeof(Plugin).Assembly.GetName().Version ?? new Version();
+        var all = LoadChangelog();
+        var releases = pluginInterface.IsDev ? all : Changelog.Shipped(all, current);
+        var seenUpTo = releases.Select(r => r.Version).Append(current).Max()!;
+        _changelogWindow = new ChangelogWindow(releases, config, () => MarkSeen(config, seenUpTo));
+        _mainWindow = new MainWindow(config, TriggerJumpscare);
+        _windowSystem.AddWindow(_mainWindow);
+        _windowSystem.AddWindow(_changelogWindow);
 
-        _audio = new JumpscareAudio(_configuration);
-        _overlay = new JumpscareOverlay(_pluginInterface.UiBuilder, textureProvider);
-        _timer = new JumpscareTimer(framework, _configuration);
-        _timer.OnJumpscareTriggered += TriggerJumpscare;
+        var unseen = Changelog.Unseen(releases, config.LastSeenVersion, freshInstall: pluginInterface.Reason == PluginLoadReason.Installer);
+        Diagnostics.Event($"changelog: last seen {config.LastSeenVersion ?? "none"}, running {current}, {releases.Count} releases, {unseen.Count} unseen");
+        if (unseen.Count > 0)
+            _changelogWindow.Show(unseen);
+        else
+            MarkSeen(config, seenUpTo);
 
-        _windowSystem = new WindowSystem("FoxyJumpscarePlugin");
-        _settingsWindow = new SettingsWindow(_configuration, _pluginInterface, TriggerJumpscare);
-        _windowSystem.AddWindow(_settingsWindow);
+        _audio = new JumpscareAudio(config);
+        _overlay = new JumpscareOverlay();
 
-        RegisterUiHandlers();
-        RegisterCommand();
-    }
-
-    private Configuration LoadOrCreateConfiguration()
-    {
-        return _pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-    }
-
-    private void RegisterUiHandlers()
-    {
-        _pluginInterface.UiBuilder.Draw += _windowSystem.Draw;
-        _pluginInterface.UiBuilder.OpenConfigUi += ToggleSettingsWindow;
-        _pluginInterface.UiBuilder.OpenMainUi += ToggleSettingsWindow;
-    }
-
-    private void RegisterCommand()
-    {
-        _commandManager.AddHandler(_commandName, new CommandInfo(OnCommand)
+        // Dalamud never calls Dispose on a plugin whose ctor threw, so tear down ourselves.
+        try
         {
-            HelpMessage = "Opens the Foxy Jumpscare settings window"
+            pluginInterface.UiBuilder.Draw += _windowSystem.Draw;
+            pluginInterface.UiBuilder.OpenMainUi += OpenMain;
+            pluginInterface.UiBuilder.OpenConfigUi += OpenMain;
+            Services.CommandManager.AddHandler(_commandName, new CommandInfo((_, _) => _mainWindow.Toggle())
+            {
+                HelpMessage = "Open the Foxy Jumpscare window.",
+            });
+            _timer = new JumpscareTimer(config, () => TriggerRandomJumpscare(config));
+            _devBridge = CreateDevBridge(config, releases);
+        }
+        catch
+        {
+            Teardown();
+            throw;
+        }
+    }
+
+    public void Dispose() => Teardown();
+
+    private void Teardown()
+    {
+        _devBridge?.Dispose();
+        _timer?.Dispose();
+        Services.CommandManager.RemoveHandler(_commandName);
+        Services.PluginInterface.UiBuilder.OpenConfigUi -= OpenMain;
+        Services.PluginInterface.UiBuilder.OpenMainUi -= OpenMain;
+        Services.PluginInterface.UiBuilder.Draw -= _windowSystem.Draw;
+        _windowSystem.RemoveAllWindows();
+        _overlay.Dispose();
+        _audio.Dispose();
+    }
+
+    private DevBridge CreateDevBridge(Configuration config, IReadOnlyList<Release> releases) => new(
+        "FoxyJumpscare",
+        () => new
+        {
+            windowOpen = _mainWindow.IsOpen,
+            changelogOpen = _changelogWindow.IsOpen,
+            lastSeen = config.LastSeenVersion,
+            discordDismissed = config.DiscordNoticeDismissed,
+            enabled = config.Enabled,
+            pausedBecause = PauseRules.CurrentReason(config),
+            odds = config.JumpscareOdds,
+            volume = config.Volume,
+            frameCount = _overlay.FrameCount,
+            screamPlaying = _audio.IsPlaying,
+            longestDrawGapMs = _overlay.LongestDrawGapMs,
+            trace = Diagnostics.Enabled,
+        },
+        new Dictionary<string, Action>
+        {
+            ["open"] = OpenMain,
+            ["close"] = () => _mainWindow.IsOpen = false,
+            ["settings"] = _mainWindow.ToggleSettings,
+            ["jumpscare"] = TriggerJumpscare,
+            ["changelog"] = () => _changelogWindow.Show(releases),
+            ["close-changelog"] = () => _changelogWindow.IsOpen = false,
+            ["discord-reset"] = () => config.DiscordNoticeDismissed = false,
+            ["trace-on"] = () => Diagnostics.Enabled = true,
+            ["trace-off"] = () => Diagnostics.Enabled = false,
         });
+
+    private static IReadOnlyList<Release> LoadChangelog()
+    {
+        using var stream = typeof(Plugin).Assembly.GetManifestResourceStream("CHANGELOG.md");
+        if (stream is null)
+            return [];
+        using var reader = new StreamReader(stream);
+        return Changelog.Parse(reader.ReadToEnd());
+    }
+
+    private static void MarkSeen(Configuration config, Version seen)
+    {
+        var version = seen.ToString();
+        if (config.LastSeenVersion == version)
+            return;
+        config.LastSeenVersion = version;
+        config.Save();
+        Diagnostics.Event($"changelog seen up to {version}");
+    }
+
+    private void TriggerRandomJumpscare(Configuration config)
+    {
+        if (PauseRules.CurrentReason(config) is { } reason)
+        {
+            Diagnostics.Event($"jumpscare skipped: {reason}");
+            return;
+        }
+
+        TriggerJumpscare();
     }
 
     private void TriggerJumpscare()
     {
-        _overlay.TriggerJumpscare();
-        _audio.PlayScream();
+        Diagnostics.Event("jumpscare triggered");
+        _overlay.Play();
+        _audio.Play();
     }
 
-    private void OnCommand(string command, string args)
-    {
-        ToggleSettingsWindow();
-    }
-
-    private void ToggleSettingsWindow()
-    {
-        _settingsWindow.IsOpen = !_settingsWindow.IsOpen;
-    }
-
-    public void Dispose()
-    {
-        UnregisterEventHandlers();
-        DisposeSubsystems();
-        _commandManager.RemoveHandler(_commandName);
-        GC.SuppressFinalize(this);
-    }
-
-    private void UnregisterEventHandlers()
-    {
-        _timer.OnJumpscareTriggered -= TriggerJumpscare;
-        _pluginInterface.UiBuilder.Draw -= _windowSystem.Draw;
-        _pluginInterface.UiBuilder.OpenConfigUi -= ToggleSettingsWindow;
-        _pluginInterface.UiBuilder.OpenMainUi -= ToggleSettingsWindow;
-    }
-
-    private void DisposeSubsystems()
-    {
-        _timer.Dispose();
-        _audio.Dispose();
-        _overlay.Dispose();
-        _settingsWindow.Dispose();
-    }
+    private void OpenMain() => _mainWindow.IsOpen = true;
 }

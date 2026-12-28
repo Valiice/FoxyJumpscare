@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Foxy Jumpscare** is a Dalamud plugin for Final Fantasy XIV that triggers random FNAF-style Withered Foxy jumpscares during gameplay. Built using Dalamud.NET.Sdk 14.0.1, targeting .NET 10.0-windows.
+**Foxy Jumpscare** is a Dalamud plugin for Final Fantasy XIV that triggers random FNAF-style Withered Foxy jumpscares during gameplay. Built using Dalamud.NET.Sdk 15.0.0, targeting .NET 10.0-windows.
 
 **Note:** The project directory has been renamed to `FoxyJumpscare`, matching the namespace and output DLL name.
 
@@ -30,128 +30,87 @@ dotnet clean FoxyJumpscare/FoxyJumpscare.csproj
 ## Project Architecture
 
 ### Framework & Dependencies
-- **Dalamud.NET.Sdk 14.0.1**: Plugin framework and build tooling
+- **Dalamud.NET.Sdk 15.0.0**: Plugin framework and build tooling
 - **Target Framework**: .NET 10.0-windows (x64)
-- **NAudio 2.2.1**: Audio playback for scream sound effect
-- **SixLabors.ImageSharp 3.1.12**: GIF decoding and frame extraction
+- **NAudio.WinMM 2.2.1**: Audio playback for scream sound effect
 
-### Project Structure (Separation of Concerns)
+### Project Structure
+
+Follows `PluginTemplate`.
 
 ```
+FoxyJumpscare.Core/                # Pure logic, no Dalamud types
+├── Changelog.cs                   # Parses CHANGELOG.md
+├── JumpscareAnimation.cs          # Elapsed time to frame index
+└── JumpscareOdds.cs               # Odds to readable average wait
+FoxyJumpscare.Tests/               # xunit tests for Core
 FoxyJumpscare/
-├── Plugin.cs                      # Main entry point (like Program.cs)
-├── GlobalUsings.cs                # Global using directives
-├── FoxyJumpscare.json            # Plugin manifest for distribution
-│
-├── Core/                          # Core infrastructure
-│   └── Configuration.cs           # Settings storage and persistence
-│
-├── Systems/                       # Game systems
-│   ├── JumpscareTimer.cs         # Random trigger logic (1/X chance per second)
-│   ├── JumpscareAudio.cs         # NAudio sound playback
-│   └── JumpscareOverlay.cs       # ImGui fullscreen animation rendering
-│
-├── UI/                           # User interface
-│   └── SettingsWindow.cs         # Configuration window
-│
-└── Resources/                    # Embedded assets
-    ├── FNAF2FoxyJumpscare.gif # Animated jumpscare (decoded at runtime)
-    └── scream.mp3                # Scream sound effect
+├── Plugin.cs                      # Entry point
+├── Services.cs                    # Dalamud services
+├── DevBridge.cs                   # DalamudMCP state and test actions (dev builds only)
+├── Diagnostics.cs                 # Optional trace.log ("Debug trace" setting, off by default)
+├── Core/Configuration.cs          # Settings
+├── Systems/                       # JumpscareTimer, JumpscareAudio, JumpscareOverlay, JumpscareFrames, PauseRules
+├── Windows/                       # Theme, MainWindow, ChangelogWindow, DiscordNotice
+└── Resources/                     # Frames/*.png and scream.mp3, embedded
 ```
 
 ### Key Components
 
-**Plugin.cs**
-- Implements `IDalamudPlugin`
-- Registers `/foxy` command
-- Coordinates all subsystems
-- Handles OpenMainUi and OpenConfigUi callbacks
-
 **JumpscareTimer.cs**
-- Subscribes to `IFramework.Update`
-- Checks every 1 second with configurable odds (default 1/10000)
-- Triggers jumpscare event when roll succeeds
+- Rolls once per second on a `PeriodicTimer`, nothing runs per frame
+- On a hit, moves to the framework thread and triggers the jumpscare, unless `PauseRules` gives a reason to skip it
+- The test button ignores `PauseRules`
+- Cutscenes pause by default
+
+**JumpscareFrames.cs**
+- Loads the PNG frames in the background at startup and keeps the textures, so a jumpscare never waits on loading
 
 **JumpscareOverlay.cs**
-- Loads GIF and decodes all frames at startup using ImageSharp
-- Animates at 30 FPS (0.033s per frame)
-- Fullscreen ImGui window with transparency effects
-- Plays animation once then disappears
-- **Important:** Applies transparent window background during jumpscare
+- Picks the frame from elapsed time at 30 FPS, so a slow game frame never stretches the animation
+- Draws on the main viewport's foreground draw list (no ImGui window, no focus change)
+- Subscribed to `UiBuilder.Draw` only while a jumpscare is playing, and turns off Dalamud's automatic UI hiding for that time so Foxy also shows in cutscenes, group pose and with the UI hidden
 
 **JumpscareAudio.cs**
 - Uses NAudio (WaveOutEvent) for audio playback
-- Pre-caches embedded MP3 bytes at construction; plays audio off-thread via `Task.Run()`
-- Thread-safe `_waveOut` access with lock for concurrent play/dispose
+- All audio device work runs off the game thread
+- Never set `WaveOutEvent.Volume`: it is the Windows mixer volume of the whole game. The scream volume is applied to the samples
+- Screams are chained: a new one stops the previous and waits for it to release the device
+- The `PlaybackStopped` handler must never throw: NAudio raises it on a raw pool thread, which would crash the game
 - Configurable volume (0.0 - 1.0)
 
 **Configuration.cs**
 - `JumpscareOdds`: 1/X chance (range: 1000-50000, default: 10000)
 - `Volume`: Audio volume (0.0-1.0, default: 0.8)
 - `Enabled`: Toggle jumpscare functionality
-- Persists to JSON via Dalamud plugin config system
+- Must stay in the `FoxyJumpscare.Core` namespace of the `FoxyJumpscare` assembly: saved configs store the type name
 
-**SettingsWindow.cs**
-- Sliders for odds and volume
-- Enable/disable toggle
-- "Test Jumpscare" button
-
-### Technical Implementation Details
-
-**GIF Animation:**
-- GIF decoded at startup into individual frames
-- Frames stored as `IDalamudTextureWrap` array
-- 30 FPS playback (matches FNAF mod reference)
-- Animation plays once and ends (no looping)
-
-**ImGui Transparency Effect:**
-- Applied ONLY during jumpscare (not before/after)
-- `ImGui.PushStyleColor(ImGuiCol.WindowBg, transparent)`
-- `ImGuiWindowFlags.NoBackground`
-- Styles pushed/popped each frame during active jumpscare
-- Automatically restores when jumpscare ends
-
-**Random Trigger:**
-- `Random.Shared.Next(1, odds + 1)` - thread-safe
-- Triggers only when roll == 1
-- Respects `Enabled` configuration setting
+**DevBridge.cs**
+- Registers `FoxyJumpscare.MCP.GetState` and `FoxyJumpscare.MCP.Run` for the `dalamud` MCP, only when loaded as a dev plugin
+- Actions: `open`, `close`, `settings`, `jumpscare`, `changelog`, `close-changelog`, `discord-reset`, `trace-on`, `trace-off`
+- `longestDrawGapMs` in the state is the worst frame gap of the last jumpscare: use it to check for stutter
 
 ## Development Workflow
 
-1. **Testing**: Copy `FoxyJumpscare/bin/Debug/FoxyJumpscare.dll` to `%APPDATA%\XIVLauncher\devPlugins\FoxyJumpscare\`
-2. **Reload**: Use `/xlplugins` command in-game
-3. **Settings**: Type `/foxy` to open configuration window
-4. **Test**: Click "Test Jumpscare" button to preview
+1. **Testing**: Build, then add the full path of `FoxyJumpscare.dll` in its build folder as a dev plugin location in `/xlsettings`. It needs the other DLLs next to it, so never copy it alone
+2. **Reload**: Use `/xlplugins` in-game
+3. **Test**: Type `/foxy` and click "Test jumpscare"
 
 ## Plugin Manifest
 
-Two manifest sources (both required):
-- **FoxyJumpscare.json**: Distribution manifest with RepoUrl, IconUrl, etc.
-- **.csproj PropertyGroup**: Build-time manifest (required by DalamudPackager)
+`FoxyJumpscare.json` is the only manifest. The version comes from `AssemblyVersion` in the csproj.
 
 ## Important Notes
 
 - **Build preference**: Debug builds only (unless user requests Release)
-- **ImGui namespace**: Use `Dalamud.Bindings.ImGui` with global using alias
-- **Texture API**: `ITextureProvider.CreateFromRaw()` with `RawImageSpecification.Rgba32()`
 - **Thread safety**: All Dalamud callbacks run on game thread; audio playback runs off-thread
 - **Validation warnings fixed**: OpenMainUi registered, Tags added to manifest
 - **No Release builds**: User prefers Debug for testing
 
-## Asset Sources
+## Assets
 
-- **Foxy GIF**: `FNAF2FoxyJumpscare.gif` (1.3MB, 14 frames)
-- **Scream Sound**: `scream.mp3` (27KB, actual FNAF sound)
-- Both embedded as resources in the DLL
-
-## Performance Considerations
-
-- GIF decoded once at startup (not per-trigger)
-- All frames pre-loaded as textures
-- 30 FPS animation (0.033s frame duration)
-- No pixel manipulation (removed grey background code that broke image)
-- Audio setup runs off game thread (`Task.Run`) to avoid frame hitches
-- Minimal overhead when jumpscare inactive
+- `Resources/Frames/foxy00.png` to `foxy13.png`: lossless frames split from the FNAF2 Foxy GIF, 1000x750, played in name order
+- `Resources/scream.mp3`: the FNAF scream
 
 ## CI/CD & GitHub Actions
 

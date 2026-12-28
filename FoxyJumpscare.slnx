@@ -6,4 +6,6 @@
   <Project Path="FoxyJumpscare/FoxyJumpscare.csproj">
     <Platform Solution="*|x64" Project="x64" />
   </Project>
+  <Project Path="FoxyJumpscare.Core/FoxyJumpscare.Core.csproj" />
+  <Project Path="FoxyJumpscare.Tests/FoxyJumpscare.Tests.csproj" />
 </Solution>

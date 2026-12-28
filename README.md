@@ -16,12 +16,14 @@
 
 ## Settings
 
-Type `/foxy` in-game to open the configuration window.
+Type `/foxy` in-game to open the window.
 
-- **Enable/Disable** - Toggle jumpscares on/off
-- **Odds** - 1/1000 to 1/50000 (lower = more scary)
-- **Volume** - 0-100%
-- **Test Button** - Preview before you regret it
+- **Random jumpscares** turns them on or off.
+- **Chance per second** goes from 1 in 1000 to 1 in 50000. Lower means more scares. The window shows how often that is on average.
+- **Scream volume** goes from 0 to 100%.
+- **Test jumpscare** plays one right away.
+
+Right-click a slider to reset it. The cog opens settings to pause random jumpscares in duties, combat or cutscenes (only cutscenes are paused by default), a debug trace option and a switch for the Support and Discord buttons.
 
 ## License
 
